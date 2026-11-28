@@ -1,14 +1,14 @@
 'use strict';
 
-require('./lib/env').loadEnv();
+require('./env').loadEnv();
 
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const urlMod = require('url');
 
-const catalog = require('./lib/catalog');
-const store = require('./lib/store');
+const catalog = require('./catalog');
+const store = require('./store');
 const razorpay = require('./lib/razorpay');
 const mailer = require('./lib/mailer');
 
@@ -687,8 +687,8 @@ function createAppServer() {
 
 if (require.main === module) {
   const server = createAppServer();
-  server.listen(PORT, function () {
-    console.log('Cleadsy Payment Backend listening on http://localhost:' + PORT);
+  server.listen(PORT, '0.0.0.0', function () {
+    console.log('Cleadsy Payment Backend listening on port ' + PORT);
   });
 }
 
