@@ -9,8 +9,8 @@ const urlMod = require('url');
 
 const catalog = require('./catalog');
 const store = require('./store');
-const razorpay = require('./lib/razorpay');
-const mailer = require('./lib/mailer');
+const razorpay = require('./razorpay');
+const mailer = require('./mailer');
 
 const PORT = Number(process.env.PORT || 5000);
 const sseClients = [];
