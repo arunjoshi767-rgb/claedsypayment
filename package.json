@@ -1,0 +1,13 @@
+{
+  "name": "cleadsy-payment-backend",
+  "version": "1.0.0",
+  "description": "Real-time Razorpay payment gateway, marketing email & live chatbot ad sync backend for Cleadsy",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/verify.test.js"
+  },
+  "engines": {
+    "node": ">=6.10.1"
+  }
+}
