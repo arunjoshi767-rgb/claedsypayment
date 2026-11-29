@@ -3,6 +3,8 @@
 require('./env').loadEnv();
 
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const urlMod = require('url');
@@ -38,6 +40,74 @@ function sendJson(res, status, data) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', Buffer.byteLength(body));
   res.end(body);
+}
+
+
+let firebaseCertCache = null;
+let firebaseCertExpiresAt = 0;
+let firebaseCertRequest = null;
+
+function getFirebaseSigningCerts() {
+  if (firebaseCertCache && Date.now() < firebaseCertExpiresAt) return Promise.resolve(firebaseCertCache);
+  if (firebaseCertRequest) return firebaseCertRequest;
+  firebaseCertRequest = new Promise(function (resolve, reject) {
+    https.get('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com', function (response) {
+      const chunks = [];
+      response.on('data', function (chunk) { chunks.push(chunk); });
+      response.on('end', function () {
+        if (response.statusCode !== 200) return reject(new Error('Could not retrieve Firebase signing certificates.'));
+        try {
+          firebaseCertCache = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          const cacheControl = String(response.headers['cache-control'] || '');
+          const match = cacheControl.match(/max-age=(\\d+)/i);
+          firebaseCertExpiresAt = Date.now() + (match ? Number(match[1]) * 1000 : 3600000);
+          resolve(firebaseCertCache);
+        } catch (err) { reject(err); }
+      });
+    }).on('error', reject);
+  }).then(function (certs) { firebaseCertRequest = null; return certs; }, function (err) { firebaseCertRequest = null; throw err; });
+  return firebaseCertRequest;
+}
+
+function verifyFirebaseIdToken(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) return Promise.reject(Object.assign(new Error('Please sign in to continue.'), { statusCode: 401 }));
+  let header, claims;
+  try {
+    header = JSON.parse(Buffer.from(parts[0], 'base64').toString('utf8'));
+    claims = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
+  } catch (err) {
+    return Promise.reject(Object.assign(new Error('Invalid Firebase sign-in token.'), { statusCode: 401 }));
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (!header || header.alg !== 'RS256' || !header.kid ||
+      !claims || claims.aud !== 'cleadsy' ||
+      claims.iss !== 'https://securetoken.google.com/cleadsy' ||
+      typeof claims.sub !== 'string' || !claims.sub || claims.sub.length > 128 ||
+      !claims.exp || claims.exp <= now || !claims.iat || claims.iat > now + 60) {
+    return Promise.reject(Object.assign(new Error('Your sign-in has expired. Please sign in again.'), { statusCode: 401 }));
+  }
+  return getFirebaseSigningCerts().then(function (certs) {
+    const cert = certs[header.kid];
+    if (!cert) throw Object.assign(new Error('Unrecognized Firebase sign-in token.'), { statusCode: 401 });
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(parts[0] + '.' + parts[1]);
+    const signature = Buffer.from(parts[2].replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+    if (!verifier.verify(cert, signature)) throw Object.assign(new Error('Invalid Firebase sign-in token.'), { statusCode: 401 });
+    return {
+      uid: claims.sub,
+      email: String(claims.email || '').slice(0, 254),
+      name: String(claims.name || '').slice(0, 120),
+      phoneNumber: String(claims.phone_number || '').slice(0, 30)
+    };
+  });
+}
+
+function authenticateFirebaseRequest(req) {
+  const header = String(req.headers.authorization || '');
+  const match = header.match(/^Bearer\\s+(.+)$/i);
+  if (!match) return Promise.reject(Object.assign(new Error('Sign in to your Cleadsy account before paying.'), { statusCode: 401 }));
+  return verifyFirebaseIdToken(match[1]);
 }
 
 function readBody(req, maxBytes) {
@@ -332,7 +402,7 @@ function handleBotSubmit(req, res) {
   });
 }
 
-function handleCreateOrder(req, res) {
+function handleCreateOrder(req, res, authUser) {
   readJsonBody(req).then(function (body) {
     const category = String(body.category || '').toLowerCase().trim();
     const customer = body.customer && typeof body.customer === 'object' ? {
@@ -341,6 +411,10 @@ function handleCreateOrder(req, res) {
       email: String(body.customer.email || '').slice(0, 254),
       contact: String(body.customer.contact || '').slice(0, 30)
     } : {};
+    customer.uid = authUser.uid;
+    if (authUser.email) customer.email = authUser.email;
+    if (!customer.name && authUser.name) customer.name = authUser.name;
+    if (!customer.contact && authUser.phoneNumber) customer.contact = authUser.phoneNumber;
 
     let amountInr = 0;
     let amountPaise = 0;
@@ -436,7 +510,7 @@ function handleCreateOrder(req, res) {
   });
 }
 
-function handleVerifyPayment(req, res) {
+function handleVerifyPayment(req, res, authUser) {
   readJsonBody(req).then(function (body) {
     const orderId = String(body.razorpay_order_id || '').trim();
     const paymentId = String(body.razorpay_payment_id || '').trim();
@@ -458,6 +532,9 @@ function handleVerifyPayment(req, res) {
     const order = store.findItem('orders', 'orderId', orderId);
     if (!order) {
       return sendJson(res, 404, { ok: false, error: 'Order record not found on server.' });
+    }
+    if (!order.customer || order.customer.uid !== authUser.uid) {
+      return sendJson(res, 403, { ok: false, error: 'This payment order does not belong to your signed-in account.' });
     }
 
     return razorpay.fetchPayment(paymentId).then(function (paymentObj) {
@@ -623,11 +700,19 @@ function createAppServer() {
     }
 
     if (req.method === 'POST' && pathname === '/api/payment/create-order') {
-      return handleCreateOrder(req, res);
+      return authenticateFirebaseRequest(req).then(function (user) {
+        return handleCreateOrder(req, res, user);
+      }).catch(function (err) {
+        if (!res.writableEnded) sendJson(res, err.statusCode || 401, { ok: false, error: err.message || 'Authentication required.' });
+      });
     }
 
     if (req.method === 'POST' && pathname === '/api/payment/verify') {
-      return handleVerifyPayment(req, res);
+      return authenticateFirebaseRequest(req).then(function (user) {
+        return handleVerifyPayment(req, res, user);
+      }).catch(function (err) {
+        if (!res.writableEnded) sendJson(res, err.statusCode || 401, { ok: false, error: err.message || 'Authentication required.' });
+      });
     }
 
     if (req.method === 'POST' && pathname === '/api/payment/webhook') {
@@ -653,20 +738,20 @@ function createAppServer() {
     }
 
     if (req.method === 'GET' && pathname === '/api/subscriptions/status') {
-      const uid = String(parsed.query.uid || '').trim();
-      const email = String(parsed.query.email || '').trim().toLowerCase();
-      const subs = store.readJson('subscriptions', []);
-      const now = Date.now();
-      let match = null;
-      for (let i = 0; i < subs.length; i++) {
-        const s = subs[i];
-        if (!s || s.status !== 'active' || (s.expiresAt && s.expiresAt < now)) continue;
-        if ((uid && s.uid === uid) || (email && String(s.email || '').toLowerCase() === email)) {
-          match = s;
+      return authenticateFirebaseRequest(req).then(function (user) {
+        const subs = store.readJson('subscriptions', []);
+        const now = Date.now();
+        let match = null;
+        for (let i = 0; i < subs.length; i++) {
+          const sub = subs[i];
+          if (!sub || sub.uid !== user.uid || sub.status !== 'active' || (sub.expiresAt && sub.expiresAt < now)) continue;
+          match = sub;
           break;
         }
-      }
-      return sendJson(res, 200, { ok: true, subscription: match });
+        return sendJson(res, 200, { ok: true, subscription: match });
+      }).catch(function (err) {
+        if (!res.writableEnded) sendJson(res, err.statusCode || 401, { ok: false, error: err.message || 'Authentication required.' });
+      });
     }
 
     if (req.method === 'GET' && pathname === '/api/bot/embed.js') {
