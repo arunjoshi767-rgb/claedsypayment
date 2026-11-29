@@ -59,7 +59,7 @@ function getFirebaseSigningCerts() {
         try {
           firebaseCertCache = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           const cacheControl = String(response.headers['cache-control'] || '');
-          const match = cacheControl.match(/max-age=(\\d+)/i);
+          const match = cacheControl.match(/max-age=(\d+)/i);
           firebaseCertExpiresAt = Date.now() + (match ? Number(match[1]) * 1000 : 3600000);
           resolve(firebaseCertCache);
         } catch (err) { reject(err); }
@@ -105,9 +105,24 @@ function verifyFirebaseIdToken(token) {
 
 function authenticateFirebaseRequest(req) {
   const header = String(req.headers.authorization || '');
-  const match = header.match(/^Bearer\\s+(.+)$/i);
+  const match = header.match(/^Bearer\s+(.+)$/i);
   if (!match) return Promise.reject(Object.assign(new Error('Sign in to your Cleadsy account before paying.'), { statusCode: 401 }));
   return verifyFirebaseIdToken(match[1]);
+}
+
+function syncSubscriptionToAccount(activation, order, paymentId) {
+  const base = String(process.env.CLEADSY_ENTITLEMENTS_API_URL || '').trim();
+  const secret = String(process.env.CLEADSY_INTERNAL_SYNC_SECRET || '').trim();
+  if (!base || !secret) return Promise.resolve({ skipped: true });
+  const payload = JSON.stringify({ uid: activation.uid, email: activation.email || '', planId: activation.planId, planName: activation.planName, billing: activation.billing, status: 'active', activatedAt: Math.floor(activation.activatedAt / 1000), expiresAt: Math.floor(activation.expiresAt / 1000), orderId: order.orderId, paymentId: paymentId || '' });
+  return new Promise(function (resolve, reject) {
+    const target = new URL(base);
+    const request = https.request({ hostname: target.hostname, port: target.port || 443, path: target.pathname + target.search, method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), 'X-Cleadsy-Internal-Key': secret } }, function (response) {
+      const chunks = []; response.on('data', function (chunk) { chunks.push(chunk); });
+      response.on('end', function () { const body = Buffer.concat(chunks).toString('utf8'); if (response.statusCode < 200 || response.statusCode >= 300) return reject(new Error('Account entitlement sync failed (' + response.statusCode + '): ' + body.slice(0, 300))); resolve({ ok: true }); });
+    });
+    request.on('error', reject); request.setTimeout(15000, function () { request.destroy(new Error('Account entitlement sync timed out')); }); request.write(payload); request.end();
+  });
 }
 
 function readBody(req, maxBytes) {
@@ -279,15 +294,18 @@ function activateOrder(order, paymentObj) {
   order.activation = activation;
   store.upsertItem('orders', 'orderId', order);
 
-  return mailer.sendPaymentConfirmationEmail({
+  const syncPromise = order.category === 'pricing' ? syncSubscriptionToAccount(activation, order, paymentId) : Promise.resolve(null);
+  return syncPromise.then(function (syncResult) {
+    return mailer.sendPaymentConfirmationEmail({
     category: order.category,
     title: title,
     amountInr: order.amountInr,
     orderId: order.orderId,
     paymentId: paymentId,
     customerEmail: customerEmail
-  }).catch(function () { return null; }).then(function (mailResult) {
-    return { order: order, activation: activation, emailDelivery: mailResult, alreadyPaid: false };
+    }).catch(function () { return null; }).then(function (mailResult) {
+      return { order: order, activation: activation, emailDelivery: mailResult, entitlementSync: syncResult, alreadyPaid: false };
+    });
   });
 }
 
